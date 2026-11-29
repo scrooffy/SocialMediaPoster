@@ -24,7 +24,8 @@ class OkSender(Sender):
             text: str = '',
             photos: Optional[List[str]] = None,
             videos: Optional[List[str]] = None,
-            delayed_post_date: Optional[int] = None
+            delayed_post_date: Optional[int] = None,
+            story_path: Optional[str] = None
     ) -> None:
         """
         Publishes article in OK.ru
@@ -33,6 +34,7 @@ class OkSender(Sender):
         :param photos: List of paths to photos
         :param videos: List of video paths
         :param delayed_post_date: Unix timestamp for delayed publication
+        :param story_path: Path to an already rendered story card (published after the post)
         """
         await super().send_article(title=title, text=text, photos=photos, videos=videos)
 
@@ -71,7 +73,14 @@ class OkSender(Sender):
             if photo_tokens:
                 attachments['media'].append({'type': 'photo', 'list': [{'id': i} for i in photo_tokens]})
 
-            await self._post_request(session, attachments)
+            topic_id = await self._post_request(session, attachments)
+
+            if story_path and topic_id:
+                await self.send_story(
+                    path=story_path,
+                    link=f'https://ok.ru/group/{self.group_id}/topic/{topic_id}',
+                    session=session,
+                )
 
     async def repost(self, link: str) -> None:
         """
@@ -95,12 +104,167 @@ class OkSender(Sender):
         async with aiohttp.ClientSession() as session:
             await self._post_request(session, attachments)
 
-    async def _post_request(self, session: aiohttp.ClientSession, attachments=None):
+    async def send_story(
+            self,
+            path: str,
+            link: str = '',
+            session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        """
+        Publishes a photo moment (story) on behalf of the group.
+        :param path: Path to the story image
+        :param link: Post link like "https://ok.ru/group/123/topic/456"
+        :param session: Optional pre-configured aiohttp.ClientSession
+        """
+        owns_session = session is None
+        if owns_session:
+            session = aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=300))
+        try:
+            upload_url, photo_id = await self._get_moment_upload_url(session)
+            token = await self._upload_moment_photo(path, upload_url, photo_id, session)
+            moment_id = await self._commit_moment(photo_id, token, link, session)
+            self._concat_result(f'https://ok.ru/moment/{moment_id}')
+        except FileNotFoundError as e:
+            self._concat_result(f'Проблема отправки истории в OK.ru: "{path}": {str(e)}')
+        except Exception as e:
+            self._concat_result(f'Проблема отправки истории в OK.ru: {str(e)}')
+        finally:
+            if owns_session:
+                await session.close()
+
+    async def _get_moment_upload_url(self, session: aiohttp.ClientSession) -> tuple[str, str]:
+        """
+        Requests a moment upload URL.
+        :param session: aiohttp.ClientSession object
+        :return: Tuple of (upload_url, photo_id)
+        """
+        params = {
+            'application_key': self.application_key,
+            'access_token': self.access_token,
+            'method': 'moments.getUploadUrl',
+            'type': 'PHOTO',
+            'format': 'json'
+        }
+
+        async with session.get(self.api_url, params=params) as response:
+            result = await response.json()
+
+        if 'error_code' in result:
+            raise Exception(f"GetUploadUrl error: {result.get('error_msg', result['error_code'])}")
+
+        upload_url = result.get('upload_url')
+        photo_ids = result.get('photo_ids') or []
+        if not upload_url or not photo_ids:
+            raise Exception('OK.ru не вернул URL загрузки момента')
+
+        return upload_url, photo_ids[0]
+
+    async def _upload_moment_photo(
+            self,
+            path: str,
+            upload_url: str,
+            photo_id: str,
+            session: aiohttp.ClientSession
+    ) -> str:
+        """
+        Uploads the moment image to upload_url.
+        :param path: Path to the moment image
+        :param upload_url: URL from moments.getUploadUrl
+        :param photo_id: Photo id from moments.getUploadUrl
+        :param session: aiohttp.ClientSession object
+        :return: Upload token for moments.commit
+        """
+        mimetype, _ = mimetypes.guess_type(path)
+        if mimetype is None:
+            mimetype = 'application/octet-stream'
+
+        async with aiofiles.open(path, 'rb') as f:
+            photo_bytes = await f.read()
+
+        data = aiohttp.FormData()
+        data.add_field(
+            'pic1',
+            photo_bytes,
+            filename=os.path.basename(path),
+            content_type=mimetype
+        )
+
+        async with session.post(upload_url, data=data) as response:
+            # The CDN may answer JSON with a non-JSON Content-Type, so .json() fails.
+            raw = await response.text('utf-8')
+            try:
+                result = json.loads(raw)
+            except ValueError:
+                raise Exception(f'OK.ru вернул не-JSON ответ загрузки: {raw[:200]}')
+
+        if 'error_code' in result:
+            raise Exception(f"Upload error: {result.get('error_msg', result['error_code'])}")
+
+        photo = (result.get('photos') or {}).get(photo_id)
+        if not photo or not photo.get('token'):
+            raise Exception('OK.ru не вернул токен загруженного момента')
+
+        return photo['token']
+
+    async def _commit_moment(
+            self,
+            photo_id: str,
+            token: str,
+            link: str,
+            session: aiohttp.ClientSession
+    ) -> str:
+        """
+        Publishes the uploaded photo as a moment on behalf of the group.
+        :param photo_id: Photo id from moments.getUploadUrl
+        :param token: Upload token
+        :param link: Post link attached to the moment (optional)
+        :param session: aiohttp.ClientSession object
+        :return: Moment id
+        """
+        blocks = []
+        if link:
+            blocks.append({'link': {'href': link, 'text': 'Читать'}})
+
+        photos = [
+            {
+                'blocks': blocks,
+                'photo_id': photo_id,
+                'token': token
+            }
+        ]
+
+        params = {
+            'application_key': self.application_key,
+            'access_token': self.access_token,
+            'method': 'moments.commit',
+            'photos': json.dumps(photos, ensure_ascii=False),
+            'owner_ref': f'group:{self.group_id}',
+            'format': 'json'
+        }
+
+        async with session.post(self.api_url, data=params) as response:
+            result = await response.json()
+
+        if 'error_code' in result:
+            raise Exception(f"Commit error: {result.get('error_msg', result['error_code'])}")
+
+        moments = result.get('result') or []
+        if not moments:
+            raise Exception('OK.ru не вернул результат публикации момента')
+
+        moment = moments[0]
+        if moment.get('status') != 'SUCCESS':
+            raise Exception(moment.get('error') or 'OK.ru не смог опубликовать момент')
+
+        return moment['id']
+
+    async def _post_request(self, session: aiohttp.ClientSession, attachments=None) -> Optional[str]:
         """
         Makes a request to the server with the given parameters and,
         if successful, writes a link to the new post to a variable self.result
         :param session: aiohttp.ClientSession object
         :param attachments: dict of data
+        :return: Id of the published post or None on error
         """
         params = {
             'application_key': self.application_key,
@@ -121,12 +285,24 @@ class OkSender(Sender):
                     error_msg = json.loads(result)['error_msg']
                     raise Exception(error_msg)
 
-                result = result.replace('"', '')
-                self._concat_result(f'https://ok.ru/group/{self.group_id}/topic/{result}')
+                try:
+                    parsed = json.loads(result)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    topic_id = str(parsed.get('topic_id') or parsed.get('id') or '')
+                else:
+                    topic_id = result.replace('"', '')
+                if not topic_id:
+                    raise Exception('OK.ru не вернул id публикации')
+
+                self._concat_result(f'https://ok.ru/group/{self.group_id}/topic/{topic_id}')
+                return topic_id
         except Exception as e:
             exception_text = f"Проблема отправки статьи в OK.ru: {str(e)}"
             print(exception_text)
             self._concat_result(exception_text)
+            return None
 
     async def _upload_photo(self, session: aiohttp.ClientSession, photo_paths: List[str]) -> Optional[List[str]]:
         """
@@ -230,4 +406,6 @@ class OkSender(Sender):
         """If result is not empty, appends new line symbol to the value, otherwise just appends the value to result"""
         if self.result:
             self.result += '\n'
+        elif self.result is None:
+            self.result = ''
         self.result += text
