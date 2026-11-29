@@ -18,17 +18,27 @@ from aiogram.utils.token import TokenValidationError
 from uis.ui_form import Ui_MainWindow
 
 from sender.social_media_poster import SocialMediaPoster, FileValidationError
-from hf_handler import HfHandler
 from repost_window import RepostWindow
 
 
 class MainWindow(QMainWindow, Ui_MainWindow):
     def __init__(self):
         super(MainWindow, self).__init__()
-        self.poster = None
+        self.poster = None                                          
         self.files = None
-        self.hf_inference = None
         self.repost_dialog = None
+
+        self.tg_check = True
+        self.max_check = True
+        self.all_story_check = False
+        self.vk_story_check = False
+        self.ok_story_check = False
+
+        self.create_tg = False
+        self.create_vk = False
+        self.create_ok = False
+        self.create_max = False
+
         self.configure(settings_path='settings/settings.json')
 
     def configure(self, settings_path):
@@ -43,7 +53,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         qr.moveCenter(cp)
         self.move(qr.topLeft())
 
-        create_tg, create_vk, create_ok, create_max, create_hf = (False, False, False, False, False)
         with open(settings_path, encoding='utf_8_sig') as f:
             try:
                 smp_settings = json.load(f)
@@ -51,78 +60,83 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 smp_settings = None
 
         if smp_settings:
-            create_tg = 'telegram' in smp_settings and all((
+            self.create_tg = 'telegram' in smp_settings and all((
                 'bot_token' in smp_settings['telegram'] and smp_settings['telegram']['bot_token'],
                 'chat_id' in smp_settings['telegram'],
                 'group_name' in smp_settings['telegram']))
 
-            create_vk = 'vk' in smp_settings and all((
+            self.create_vk = 'vk' in smp_settings and all((
                 'token' in smp_settings['vk'],
                 'group_id' in smp_settings['vk']))
 
-            create_ok = 'ok' in smp_settings and all((
+            self.create_ok = 'ok' in smp_settings and all((
                 'access_token' in smp_settings['ok'],
                 'application_key' in smp_settings['ok'],
                 'application_secret_key' in smp_settings['ok'],
                 'group_id' in smp_settings['ok']))
 
-            create_max = 'max' in smp_settings and all((
+            self.create_max = 'max' in smp_settings and all((
                 'token' in smp_settings['max'],
                 'chat_id' in smp_settings['max']))
 
-            create_hf = 'hf' in smp_settings and all((
-                'token' in smp_settings['hf'],
-                'model' in smp_settings['hf'],
-                'system_prompt' in smp_settings['hf']))
-
         try:
             self.poster = SocialMediaPoster(
-                telegram=create_tg, vk=create_vk, ok=create_ok,
-                max_msgr=create_max, settings=smp_settings
+                telegram=self.create_tg, vk=self.create_vk, ok=self.create_ok,
+                max_msgr=self.create_max, settings=smp_settings
             )
         except TokenValidationError:
-            create_tg = False
+            self.create_tg = False
             self.poster = SocialMediaPoster(
-                telegram=create_tg, vk=create_vk, ok=create_ok,
-                max_msgr=create_max, settings=smp_settings
+                telegram=self.create_tg, vk=self.create_vk, ok=self.create_ok,
+                max_msgr=self.create_max, settings=smp_settings
             )
-        if not create_tg:
+        if not self.create_tg:
             self.telegram_checkbox.setEnabled(False)
             self.telegram_checkbox.setChecked(False)
             tg_font = self.telegram_checkbox.font()
             tg_font.setStrikeOut(True)
             self.telegram_checkbox.setFont(tg_font)
-        if not create_vk:
+
+            self.tg_check = False
+        if not self.create_vk:
             self.vk_checkbox.setEnabled(False)
             self.vk_checkbox.setChecked(False)
+
+            self.vk_stories_checkbox.setEnabled(False)
+            self.vk_stories_checkbox.setChecked(False)
+
             vk_font = self.vk_checkbox.font()
             vk_font.setStrikeOut(True)
             self.vk_checkbox.setFont(vk_font)
-        if not create_ok:
+            self.vk_stories_checkbox.setFont(vk_font)
+        if not self.create_ok:
             self.ok_checkbox.setEnabled(False)
             self.ok_checkbox.setChecked(False)
+
+            self.ok_stories_checkbox.setEnabled(False)
+            self.ok_stories_checkbox.setChecked(False)
+            
             ok_font = self.ok_checkbox.font()
             ok_font.setStrikeOut(True)
             self.ok_checkbox.setFont(ok_font)
-        if not create_max:
+            self.ok_stories_checkbox.setFont(ok_font)
+        if not self.create_max:
             self.max_checkbox.setEnabled(False)
             self.max_checkbox.setChecked(False)
             max_font = self.max_checkbox.font()
             max_font.setStrikeOut(True)
             self.max_checkbox.setFont(max_font)
-        if create_hf:
-            self.hf_inference = HfHandler(smp_settings['hf'])
-            self.add_emojis_button.clicked.connect(self.add_emojis_and_tags)
-        else:
-            hf_font = self.add_emojis_button.font()
-            hf_font.setStrikeOut(True)
-            self.add_emojis_button.setFont(hf_font)
-            self.add_emojis_button.setEnabled(False)
 
-        if not create_vk and not create_ok:
+            self.max_check = False
+
+        if not self.create_vk and not self.create_ok:
             self.make_repost_button.setEnabled(False)
-            if not create_tg and not create_max:
+            
+            if not self.create_tg and not self.create_max:
                 self.send_button.setEnabled(False)
+
+        if not self.create_vk or not self.create_ok:
+            self.stories_all_checkbox.setEnabled(False)
 
         self.images_file_dialog.clicked.connect(self.open_file_dialog)
         self.send_button.clicked.connect(self.send_to_social_media)
@@ -146,7 +160,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.delayed_time.setDateTime(QDateTime.currentDateTime())
         self.delayed_time.setEnabled(False)
-        self.delayed_post_check.stateChanged.connect(self.delayed_date_state_changed)
+        self.delayed_post_check.clicked.connect(self.delayed_date_state_changed)
+
+        self.stories_all_checkbox.clicked.connect(self.stories_all_state_changed)
+        self.vk_stories_checkbox.clicked.connect(self.stories_checkbox_state_changed)
+        self.ok_stories_checkbox.clicked.connect(self.stories_checkbox_state_changed)
 
         self.files = list()
 
@@ -173,9 +191,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         to_ok = self.ok_checkbox.isChecked()
         to_max = self.max_checkbox.isChecked() if not self.delayed_post_check.isChecked() else False
 
+        vk_stories = self.vk_stories_checkbox.isEnabled() and self.vk_stories_checkbox.isChecked()
+        ok_stories = self.ok_stories_checkbox.isEnabled() and self.ok_stories_checkbox.isChecked()
+
         try:
-            await self.poster.send_article(telegram=to_telegram, vk=to_vk, ok=to_ok, max_msgr=to_max,
-                                           title=title, text=text, files=files, date=delayed_post_date)
+            await self.poster.send_article(
+                telegram=to_telegram, vk=to_vk, ok=to_ok, max_msgr=to_max,
+                title=title, text=text, files=files, 
+                date=delayed_post_date, send_story_vk=vk_stories, send_story_ok=ok_stories
+            )
         except FileValidationError as e:
             await self.error_window(str(e))
             self.send_button.setEnabled(True)
@@ -214,32 +238,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             pyperclip.copy(result)
         else:
             await self.error_window('Нет данных для копирования')
-
-    @asyncSlot()
-    async def add_emojis_and_tags(self):
-        self.add_emojis_button.setEnabled(False)
-        self.add_emojis_button.setText('Думаю...')
-
-        title = self.article_title.text()
-        text = self.article_text.toPlainText()
-        article = title + text if title else text
-        try:
-            if self.legacy_hf_method_checkbox.isChecked():
-                out_article = self.hf_inference.add_emojis_and_tags(article)
-            else:
-                out_article = await self.hf_inference.add_emojis_and_tags_async(article)
-
-            if title:
-                out_title, out_text = out_article.split('\n\n', maxsplit=1)
-                self.article_title.setText(out_title)
-                self.article_text.setPlainText(out_text)
-            else:
-                self.article_text.setPlainText(out_article)
-        except Exception as e:
-            await self.error_window(f'Проблема соединения с Huggingface:\n{repr(e)}')
-
-        self.add_emojis_button.setEnabled(True)
-        self.add_emojis_button.setText('Обработать ИИ')
 
     @asyncSlot()
     async def show_repost_dialog(self):
@@ -327,14 +325,59 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def delayed_date_state_changed(self) -> None:
         if self.delayed_post_check.isChecked():
             self.delayed_time.setEnabled(True)
-            self.telegram_checkbox.setEnabled(False)
-            self.max_checkbox.setEnabled(False)
+            
+            self.tg_check = self.telegram_checkbox.isChecked()
+            self.max_check = self.max_checkbox.isChecked()
+            self.all_story_check = self.stories_all_checkbox.isChecked()
+            self.vk_story_check = self.vk_stories_checkbox.isChecked()
+            self.ok_story_check = self.ok_stories_checkbox.isChecked()
+
+            if self.create_tg:
+                self.telegram_checkbox.setEnabled(False)
+                self.telegram_checkbox.setChecked(False)
+            if self.create_max:
+                self.max_checkbox.setEnabled(False)
+                self.max_checkbox.setChecked(False)
+
+            if self.create_vk and self.create_ok:
+                self.stories_all_checkbox.setEnabled(False)
+                self.stories_all_checkbox.setChecked(False)
+            if self.create_vk:
+                self.vk_stories_checkbox.setEnabled(False)
+                self.vk_stories_checkbox.setChecked(False)      
+            if self.create_ok:
+                self.ok_stories_checkbox.setEnabled(False)
+                self.ok_stories_checkbox.setChecked(False)
         else:
             self.delayed_time.setEnabled(False)
-            if self.poster.tg is not None:
+
+            if self.create_tg:
                 self.telegram_checkbox.setEnabled(True)
-            if self.poster.max_msgr is not None:
+                self.telegram_checkbox.setChecked(self.tg_check)
+            if self.create_max:
                 self.max_checkbox.setEnabled(True)
+                self.max_checkbox.setChecked(self.max_check)
+
+            if self.create_vk and self.create_ok:
+                self.stories_all_checkbox.setEnabled(True)
+                self.stories_all_checkbox.setChecked(self.all_story_check)
+            if self.create_vk:
+                self.vk_stories_checkbox.setEnabled(True)
+                self.vk_stories_checkbox.setChecked(self.vk_story_check)
+            if self.create_ok:
+                self.ok_stories_checkbox.setEnabled(True)
+                self.ok_stories_checkbox.setChecked(self.ok_story_check)
+            
+    def stories_all_state_changed(self) -> None:
+        send_stories = self.stories_all_checkbox.isChecked()
+        if self.vk_stories_checkbox.isEnabled():
+            self.vk_stories_checkbox.setChecked(send_stories)
+        if self.ok_stories_checkbox.isEnabled():
+            self.ok_stories_checkbox.setChecked(send_stories)
+
+    def stories_checkbox_state_changed(self) -> None:
+        vk_and_ok = self.vk_stories_checkbox.isChecked() and self.ok_stories_checkbox.isChecked()
+        self.stories_all_checkbox.setChecked(vk_and_ok)        
 
     def get_timestamp(self) -> float:
         return self.delayed_time.dateTime().toPython().timestamp()
