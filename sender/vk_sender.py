@@ -4,22 +4,48 @@ import mimetypes
 import os.path
 import re
 from math import ceil
+import os
 
 import aiofiles
 import aiohttp
 
 from .sender import Sender
+from .story_builder import StoryCardBuilder
 
 
 class VkSender(Sender):
+    _API_VERSION = '5.199'
+    _EMPTY_UPLOAD_VALUES = {'', '[]', '{}'}
+    # VK allows ~3 API requests/sec — keep concurrent getWallUploadServer bursts below that.
+    _CHUNK_SIZE = 3
+    # Story link buttons use a restricted vocabulary; link_text outside it is rejected by VK.
+    _STORY_ALLOWED_LINK_TEXTS = {
+        'to_store', 'vote', 'more', 'book', 'order',
+        'enroll', 'fill', 'signup', 'buy', 'ticket',
+        'write', 'open', 'learn_more', 'view', 'go_to',
+        'contact', 'watch', 'play', 'install', 'read',
+    }
+    # VK's clickable-sticker link tooltip vocabulary (see dev.vk.ru).
+    _STORY_TOOLTIP_OPEN_POST = 'tooltip_open_post'
+
     def __init__(self, token, group_id):
         self.token = token
         self.group_id = group_id
-        self.result = None
+        self.result = ''
+
+    def _missing_upload_fields(self, upload_data: dict) -> list:
+        """Fields of an upload response that are missing or effectively empty."""
+        missing = []
+        for field in ('photo', 'server', 'hash'):
+            value = upload_data.get(field)
+            if value is None or str(value).strip() in self._EMPTY_UPLOAD_VALUES:
+                missing.append(field)
+        return missing
 
     async def send_article(
             self, title: str = '', text: str ='',
-            photos: list = None, videos: list = None, delayed_post_date: int = None
+            photos: list | None = None, videos: list | None = None,
+            delayed_post_date: int | None = None, story_path: str | None = None,
     ) -> None:
         """
         Sends an article on VK with the specified data
@@ -28,6 +54,7 @@ class VkSender(Sender):
         :param photos: List of photo paths
         :param videos: List of video paths
         :param delayed_post_date: Time in Unix timestamp format
+        :param story_path: Path to an already rendered story card (published after the post)
         :return: None
         """
         await super().send_article(title=title, text=text, photos=photos, videos=videos)
@@ -51,13 +78,13 @@ class VkSender(Sender):
                 'message': article,
                 'attachments': ','.join(attachments),
                 'access_token': self.token,
-                'v': '5.199'
+                'v': self._API_VERSION
             }
 
             if delayed_post_date:
                 params['publish_date'] = int(delayed_post_date)
 
-            await self._post_request(params, session, url)
+            post_id = await self._post_request(params, session, url)
 
             # If the number of media files is more than 10, send the remaining files
             if photos or videos:
@@ -67,6 +94,18 @@ class VkSender(Sender):
                     photos, videos, attachments = await self._upload_media(photos, videos, attachments, session)
                     params['attachments'] = ','.join(attachments)
                     await self._post_request(params, session, url)
+
+            if story_path and post_id:
+                post_url = f'https://vk.ru/wall-{self.group_id}_{post_id}'
+                await self.send_story(
+                    path=story_path,
+                    link=post_url,
+                    link_text='read',
+                    clickable_stickers=self._build_story_clickable_stickers(
+                        StoryCardBuilder.WIDTH, StoryCardBuilder.HEIGHT, post_url,
+                    ),
+                    session=session,
+                )
             return
 
     async def repost(self, link: str) -> None:
@@ -87,10 +126,134 @@ class VkSender(Sender):
                 'object': obj,
                 'group_id': self.group_id,
                 'access_token': self.token,
-                'v': '5.199'
+                'v': self._API_VERSION
             }
 
             await self._post_request(params, session, url)
+
+    async def send_story(
+            self, path: str, link: str = '', link_text: str = '',
+            clickable_stickers: str = '', session: aiohttp.ClientSession | None = None
+    ) -> None:
+        """
+        Publishes a photo story on behalf of the group, optionally with a link button.
+        :param path: Path to the story image
+        :param link: Post link like "https://vk.com/wall-123_456" (must be paired with link_text)
+        :param link_text: Restricted link-button caption (must be paired with link)
+        :param clickable_stickers: Optional JSON object making an image area clickable (best-effort)
+        :param session: Optional pre-configured aiohttp.ClientSession (tests inject a fake here)
+        :return: None
+        """
+        # link_text and link_url are only accepted together, and link_text must be from a fixed set.
+        if bool(link) != bool(link_text):
+            self.result += 'Проблема отправки истории в VK: link_text и link должны указываться вместе\n'
+            return
+        if link_text and link_text not in self._STORY_ALLOWED_LINK_TEXTS:
+            self.result += (
+                f'Проблема отправки истории в VK: недопустимый link_text "{link_text}", '
+                f'допустимые: {", ".join(sorted(self._STORY_ALLOWED_LINK_TEXTS))}\n'
+            )
+            return
+
+        owns_session = session is None
+        if owns_session:
+            session = aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=300))
+        try:
+            get_url = 'https://api.vk.ru/method/stories.getPhotoUploadServer'
+            params = {
+                'group_id': self.group_id,
+                'access_token': self.token,
+                'add_to_news': 1,
+                'v': self._API_VERSION,
+            }
+            if link:
+                params['link_text'] = link_text
+                params['link_url'] = link
+            if clickable_stickers:
+                params['clickable_stickers'] = clickable_stickers
+
+            async with session.get(get_url, params=params, ssl=False) as response:
+                data = await response.json()
+
+            if clickable_stickers and 'error' in data:
+                # The `link` sticker type is under-documented; if VK rejects it, retry
+                # without clickable_stickers so the story still publishes with the button.
+                self.result += (
+                    f'Предупреждение VK: clickable_stickers отклонены '
+                    f'({data["error"].get("error_msg", "")}); публикуем без них\n'
+                )
+                params.pop('clickable_stickers', None)
+                async with session.get(get_url, params=params, ssl=False) as response:
+                    data = await response.json()
+
+            if 'error' in data:
+                raise Exception(f'Ошибка получения URL для загрузки истории {data["error"]["error_msg"]}')
+            upload_url = data['response']['upload_url']
+
+            upload_result = await self._upload_story_to_server(path, upload_url, session)
+            story_upload = upload_result['response']['upload_result']
+
+            save_url = 'https://api.vk.ru/method/stories.save'
+            save_params = {
+                'group_id': self.group_id,
+                'upload_results': story_upload,
+                'access_token': self.token,
+                'v': self._API_VERSION,
+            }
+            if link:
+                save_params['link_text'] = link_text
+                save_params['link_url'] = link
+
+            async with session.get(save_url, params=save_params, ssl=False) as response:
+                data = await response.json()
+                if 'error' in data:
+                    raise Exception(data['error']['error_msg'])
+
+            items = data['response']['items']
+            if not items:
+                # VK silently returns an empty result instead of an error when the
+                # token lacks the `stories` scope — surface that likely cause.
+                raise Exception(
+                    'VK вернул пустой ответ stories.save'
+                )
+            item = items[0]
+            self.result += f'\nhttps://vk.ru/story{item["owner_id"]}_{item["id"]}'
+
+        except FileNotFoundError as e:
+            self.result += f'Проблема отправки истории в VK: "{path}": {str(e)}\n'
+        except Exception as e:
+            self.result += f'Проблема отправки истории в VK: {str(e)}\n'
+        finally:
+            if owns_session:
+                await session.close()
+
+    async def _upload_story_to_server(self, path: str, upload_url: str, session: aiohttp.ClientSession) -> dict:
+        """
+        Uploads the story image to upload_url.
+        :param path: Path to the story image
+        :param upload_url: URL from stories.getPhotoUploadServer
+        :param session: aiohttp.ClientSession object
+        :return: Upload result dict for stories.save
+        """
+        mime_type, _ = mimetypes.guess_type(path)
+        if mime_type is None:
+            mime_type = 'multipart/form-data'
+
+        async with aiofiles.open(path, 'rb') as f:
+            photo_bytes = await f.read()
+
+        form = aiohttp.FormData()
+        form.add_field(
+            'file',
+            photo_bytes,
+            filename=os.path.basename(path),
+            content_type=mime_type,
+        )
+
+        async with session.post(upload_url, data=form, ssl=False) as response:
+            text = await response.text()
+
+        return json.loads(text)
 
     async def _post_request(self, params: dict, session: aiohttp.ClientSession, url: str) -> None:
         """
@@ -111,6 +274,8 @@ class VkSender(Sender):
 
                 self.result += f'https://vk.ru/wall-{self.group_id}_{data["response"]["post_id"]}'
 
+                return data["response"]["post_id"]
+
         except json.decoder.JSONDecodeError:
             if data:
                 # Extracting title from error html page
@@ -119,13 +284,15 @@ class VkSender(Sender):
             else:
                 error_text = 'Неизвестная ошибка'
             self.result += f'Проблема отправки статьи в VK: {error_text}\n'
+
+            return None
         except Exception as e:
             self.result += f'Проблема отправки статьи в VK: {str(e)}\n'
 
-    async def _upload_media(
-            self, pics: list, vids: list, attachmnts: list,
-            session: aiohttp.ClientSession, video_name: str = None
-    ) -> tuple:
+            return None
+
+    async def _upload_media(self, pics: list, vids: list, attachmnts: list, 
+        session: aiohttp.ClientSession, video_name: str | None  = None) -> tuple:
         """
         Determines the order in which photos and videos are loaded
         :param pics: List of photo paths
@@ -185,15 +352,22 @@ class VkSender(Sender):
         }
 
         # VK's getWallUploadServer upload_url is single-use, so each photo (and each
-        # retry attempt) needs its own fresh URL.
-        for index, photo in enumerate(photos, 1):
-            upload_data = await self._upload_photo_with_retry(photo, get_url, params, session)
-            if upload_data:
+        # retry attempt) needs its own fresh URL — _upload_photo_with_retry fetches one
+        # per photo. Photos upload in chunks of 3 to cut wall-clock time; saves stay
+        # sequential so attachments keep their input order.
+        for start in range(0, len(photos), self._CHUNK_SIZE):
+            chunk = photos[start:start + self._CHUNK_SIZE]
+            upload_datas = await asyncio.gather(*(
+                self._upload_photo_with_retry(photo, get_url, params, session) for photo in chunk
+            ))
+            for upload_data in upload_datas:
+                if not upload_data:
+                    continue
                 attach = await self._save_photo(upload_data, session)
                 if attach:
                     attachments.append(attach)
 
-            if index < len(photos):
+            if start + self._CHUNK_SIZE < len(photos):
                 await asyncio.sleep(1)
 
         return attachments
@@ -218,13 +392,18 @@ class VkSender(Sender):
                     upload_url = data['response']['upload_url']
 
                 upload_data = await self._upload_photo_to_server(photo, upload_url, session)
-                if not upload_data.get('photo'):
-                    raise Exception(f'VK не вернул photo (ответ: {upload_data})')
+                missing = self._missing_upload_fields(upload_data)
+                if missing:
+                    raise Exception(f'VK не вернул обязательные поля {missing}: {upload_data}')
                 return upload_data
+            except FileNotFoundError as e:
+                # Missing files never appear on retry — fail fast with one clear message.
+                self.result += f'Проблема загрузки фото в VK: "{photo}": {str(e)}\n'
+                return {}
             except Exception as e:
                 last_error = e
                 if attempt < max_attempts:
-                    await asyncio.sleep(attempt)
+                    await asyncio.sleep(1)
 
         self.result += f'Проблема загрузки фото в VK: "{photo}": {str(last_error)}\n'
         return {}
@@ -293,7 +472,7 @@ class VkSender(Sender):
             self.result += f'Ошибка сохранения фото в VK: {str(e)}\n'
             return None
 
-    async def _upload_video(self, video: str, session: aiohttp.ClientSession, name: str = None,) -> list:
+    async def _upload_video(self, video: str, session: aiohttp.ClientSession, name: str | None = None,) -> list:
         """
         Uploads and saves a video in VK
         :param video: Path to video
@@ -305,7 +484,7 @@ class VkSender(Sender):
         params = {
             'access_token': self.token,
             'group_id': self.group_id,
-            'v': '5.199'
+            'v': self._API_VERSION
         }
         if name:
             params['name'] = name
@@ -347,3 +526,30 @@ class VkSender(Sender):
         except Exception as e:
             self.result += f'Проблема отправки видео в VK: {str(e)}\n'
             return []
+
+    def _build_story_clickable_stickers(self, width: int, height: int, link: str) -> str:
+        """
+        Строит JSON-объект clickable_stickers, делающий всю область истории кликабельной.
+
+        :param width: Ширина загружаемого изображения истории
+        :param height: Высота загружаемого изображения истории
+        :param link: Ссылка для перехода (например, на пост)
+        :return: JSON-строка для параметра clickable_stickers
+        """
+        return json.dumps({
+            'original_width': width,
+            'original_height': height,
+            'clickable_stickers': [
+                {
+                    'type': 'link',
+                    'link': link,
+                    'tooltip_text_key': self._STORY_TOOLTIP_OPEN_POST,
+                    'clickable_area': [
+                        {'x': 0, 'y': 0},
+                        {'x': width, 'y': 0},
+                        {'x': width, 'y': height},
+                        {'x': 0, 'y': height},
+                    ],
+                }
+            ],
+        })
