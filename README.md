@@ -87,7 +87,7 @@ For the application to work properly, you need to add api tokens and other setti
  2. Move to application settings and copy ID
  3. In this link, insert copied ID instead of `<app_id>`:
 	```
-	https://oauth.vk.com/authorize?client_id=<app_id>&redirect_uri=https://api.vk.com/blank.html&scope=offline,wall,photos,video&response_type=token
+	https://oauth.vk.com/authorize?client_id=<app_id>&redirect_uri=https://api.vk.com/blank.html&scope=offline,wall,photos,video,stories&response_type=token
 	```
 4. Paste the ready link into the browser and press Enter
 5. Your token is in the browser's link field after `token=`
@@ -117,4 +117,3 @@ For the application to work properly, you need to add api tokens and other setti
 
 ## Licence
 MIT
-
