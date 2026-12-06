@@ -42,8 +42,10 @@ Simple software for creating an article and sending it to Telegram and MAX chann
 	```
  2. Run command:
 	 ```bash
-	 pyinstaller --noconfirm --onedir --windowed --icon "icon256.ico" --name "Social Media Poster" --add-data "settings/settings.json;." --add-data "icon256.png;." --copy-metadata "magic_filter"  "mainwindow.py"
+	 pyinstaller --noconfirm "Social Media Poster.spec"
 	 ```
+	 The spec lists every bundled file explicitly, so only the FriBiDi
+	 binary and its notices are shipped, not the whole `font/fribidi` folder.
 3. Make directory `settings` and move file `settings.json` to this dir
 
 ## Configure settings
@@ -117,3 +119,9 @@ For the application to work properly, you need to add api tokens and other setti
 
 ## Licence
 MIT
+
+Bundled third-party components keep their own licences:
+- `font/Inter` — SIL Open Font License 1.1 (`font/Inter/OFL.txt`)
+- `font/Noto_Color_Emoji` — SIL Open Font License 1.1 (`font/Noto_Color_Emoji/OFL.txt`)
+- `font/fribidi/libfribidi-0.dll` — GNU LGPL 2.1+ (`font/fribidi/COPYING`; source available upstream, details in `font/fribidi/SOURCE.txt`)
+
