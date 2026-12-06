@@ -1,11 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import copy_metadata
 
-datas = [('settings/settings.json', '.'), ('icon256.png', '.')]
+# Файлы перечислены поимённо, а не каталогами: приложению нужны только
+# шрифты и DLL, лицензионные тексты кладём рядом для соблюдения лицензий.
+datas = [
+    ('settings/settings.json', '.'),
+    ('icon256.png', '.'),
+    ('font/Inter/Inter_28pt-Bold.ttf', 'font/Inter'),
+    ('font/Inter/OFL.txt', 'font/Inter'),
+    ('font/Noto_Color_Emoji/NotoColorEmoji-Regular.ttf', 'font/Noto_Color_Emoji'),
+    ('font/Noto_Color_Emoji/OFL.txt', 'font/Noto_Color_Emoji'),
+    ('font/fribidi/libfribidi-0.dll', 'font/fribidi'),
+    ('font/fribidi/COPYING', 'font/fribidi'),
+    ('font/fribidi/SOURCE.txt', 'font/fribidi'),
+]
 datas += copy_metadata('magic_filter')
-
-
-block_cipher = None
 
 
 a = Analysis(
@@ -18,12 +27,10 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
     noarchive=False,
+    optimize=0,
 )
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
@@ -46,7 +53,6 @@ exe = EXE(
 coll = COLLECT(
     exe,
     a.binaries,
-    a.zipfiles,
     a.datas,
     strip=False,
     upx=True,

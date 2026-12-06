@@ -1,0 +1,23 @@
+FriBiDi (GNU FriBidi) — libfribidi-0.dll
+========================================
+
+This directory redistributes the unmodified binary libfribidi-0.dll,
+version 1.0.18 (interface version 4), built for Windows x86-64 with
+mingw-w64 (MSYS2 package: mingw-w64-x86_64-fribidi).
+
+The library is licensed under the GNU Lesser General Public License
+version 2.1 or later. See COPYING in this directory for the full text.
+
+In accordance with LGPL-2.1 section 4, the complete corresponding
+machine-readable source code for this exact version is available from
+the upstream release below (a designated place, which section 4 allows
+in place of shipping the source alongside the binary):
+
+  Version:  1.0.18
+  SHA-256:  1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f
+  Upstream: https://github.com/fribidi/fribidi/releases/tag/v1.0.18
+  Archive:  https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz
+
+The binary is not modified. Build the source with the standard
+mingw-w64/MSYS2 flags for the fribidi package to reproduce the shipped
+DLL.
