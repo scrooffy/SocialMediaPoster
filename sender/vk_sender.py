@@ -33,6 +33,15 @@ class VkSender(Sender):
         self.group_id = group_id
         self.result = ''
 
+    def _append_result(self, text: str) -> None:
+        """Appends a message to result so each message starts on its own line."""
+        text = text.strip('\n')
+        if not text:
+            return
+        if self.result:
+            self.result += '\n'
+        self.result += text
+
     def _missing_upload_fields(self, upload_data: dict) -> list:
         """Fields of an upload response that are missing or effectively empty."""
         missing = []
@@ -146,12 +155,12 @@ class VkSender(Sender):
         """
         # link_text and link_url are only accepted together, and link_text must be from a fixed set.
         if bool(link) != bool(link_text):
-            self.result += 'Проблема отправки истории в VK: link_text и link должны указываться вместе\n'
+            self._append_result('Проблема отправки истории в VK: link_text и link должны указываться вместе')
             return
         if link_text and link_text not in self._STORY_ALLOWED_LINK_TEXTS:
-            self.result += (
+            self._append_result(
                 f'Проблема отправки истории в VK: недопустимый link_text "{link_text}", '
-                f'допустимые: {", ".join(sorted(self._STORY_ALLOWED_LINK_TEXTS))}\n'
+                f'допустимые: {", ".join(sorted(self._STORY_ALLOWED_LINK_TEXTS))}'
             )
             return
 
@@ -172,26 +181,7 @@ class VkSender(Sender):
             if clickable_stickers:
                 params['clickable_stickers'] = clickable_stickers
 
-            async with session.get(get_url, params=params, ssl=False) as response:
-                data = await response.json()
-
-            if clickable_stickers and 'error' in data:
-                # The `link` sticker type is under-documented; if VK rejects it, retry
-                # without clickable_stickers so the story still publishes with the button.
-                self.result += (
-                    f'Предупреждение VK: clickable_stickers отклонены '
-                    f'({data["error"].get("error_msg", "")}); публикуем без них\n'
-                )
-                params.pop('clickable_stickers', None)
-                async with session.get(get_url, params=params, ssl=False) as response:
-                    data = await response.json()
-
-            if 'error' in data:
-                raise Exception(f'Ошибка получения URL для загрузки истории {data["error"]["error_msg"]}')
-            upload_url = data['response']['upload_url']
-
-            upload_result = await self._upload_story_to_server(path, upload_url, session)
-            story_upload = upload_result['response']['upload_result']
+            story_upload = await self._upload_story_with_retry(path, get_url, params, session)
 
             save_url = 'https://api.vk.ru/method/stories.save'
             save_params = {
@@ -208,24 +198,76 @@ class VkSender(Sender):
                 data = await response.json()
                 if 'error' in data:
                     raise Exception(data['error']['error_msg'])
+                if 'response' not in data:
+                    raise Exception(f'VK вернул неожиданный ответ stories.save: {data}')
 
-            items = data['response']['items']
+            items = data['response'].get('items') or []
             if not items:
                 # VK silently returns an empty result instead of an error when the
                 # token lacks the `stories` scope — surface that likely cause.
                 raise Exception(
-                    'VK вернул пустой ответ stories.save'
+                    'VK вернул пустой ответ stories.save — возможно, у токена нет прав (scope stories)'
                 )
             item = items[0]
-            self.result += f'\nhttps://vk.ru/story{item["owner_id"]}_{item["id"]}'
+            self._append_result(f'https://vk.ru/story{item["owner_id"]}_{item["id"]}')
 
         except FileNotFoundError as e:
-            self.result += f'Проблема отправки истории в VK: "{path}": {str(e)}\n'
+            self._append_result(f'Проблема отправки истории в VK: "{path}": {str(e)}')
         except Exception as e:
-            self.result += f'Проблема отправки истории в VK: {str(e)}\n'
+            self._append_result(f'Проблема отправки истории в VK: {str(e)}')
         finally:
             if owns_session:
                 await session.close()
+
+    async def _upload_story_with_retry(
+            self, path: str, get_url: str, params: dict, session: aiohttp.ClientSession,
+    ) -> str:
+        """
+        Uploads the story image, fetching a fresh single-use upload URL per attempt.
+        Retries only the upload stage; stories.save is called once by the caller.
+        :param path: Path to the story image
+        :param get_url: URL of stories.getPhotoUploadServer method
+        :param params: Request parameters for getPhotoUploadServer
+        :param session: aiohttp.ClientSession object
+        :return: upload_result string for stories.save
+        """
+        last_error = None
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                async with session.get(get_url, params=params, ssl=False) as response:
+                    data = await response.json()
+
+                if 'clickable_stickers' in params and 'error' in data:
+                    # The `link` sticker type is under-documented; if VK rejects it,
+                    # retry without clickable_stickers so the story still publishes.
+                    self._append_result(
+                        f'Предупреждение VK: clickable_stickers отклонены '
+                        f'({data["error"].get("error_msg", "")}); публикуем без них'
+                    )
+                    params.pop('clickable_stickers', None)
+                    async with session.get(get_url, params=params, ssl=False) as response:
+                        data = await response.json()
+
+                if 'error' in data:
+                    raise Exception(f'Ошибка получения URL для загрузки истории {data["error"]["error_msg"]}')
+                if 'response' not in data or 'upload_url' not in data['response']:
+                    raise Exception(f'VK не вернул upload_url: {data}')
+                upload_url = data['response']['upload_url']
+
+                upload_result = await self._upload_story_to_server(path, upload_url, session)
+                if 'response' not in upload_result or 'upload_result' not in upload_result['response']:
+                    raise Exception(f'VK не вернул upload_result: {upload_result}')
+                return upload_result['response']['upload_result']
+            except FileNotFoundError:
+                # Missing files never appear on retry — fail fast with one clear message.
+                raise
+            except Exception as e:
+                last_error = e
+                if attempt < max_attempts:
+                    await asyncio.sleep(1)
+
+        raise Exception(f'не удалось загрузить историю после {max_attempts} попыток: {last_error}')
 
     async def _upload_story_to_server(self, path: str, upload_url: str, session: aiohttp.ClientSession) -> dict:
         """
@@ -272,7 +314,7 @@ class VkSender(Sender):
                 if 'error' in data:
                     raise Exception(data["error"]["error_msg"])
 
-                self.result += f'https://vk.ru/wall-{self.group_id}_{data["response"]["post_id"]}'
+                self._append_result(f'https://vk.ru/wall-{self.group_id}_{data["response"]["post_id"]}')
 
                 return data["response"]["post_id"]
 
@@ -283,11 +325,11 @@ class VkSender(Sender):
                 error_text = match.group(1) if match else 'Неизвестная ошибка'
             else:
                 error_text = 'Неизвестная ошибка'
-            self.result += f'Проблема отправки статьи в VK: {error_text}\n'
+            self._append_result(f'Проблема отправки статьи в VK: {error_text}')
 
             return None
         except Exception as e:
-            self.result += f'Проблема отправки статьи в VK: {str(e)}\n'
+            self._append_result(f'Проблема отправки статьи в VK: {str(e)}')
 
             return None
 
@@ -398,14 +440,14 @@ class VkSender(Sender):
                 return upload_data
             except FileNotFoundError as e:
                 # Missing files never appear on retry — fail fast with one clear message.
-                self.result += f'Проблема загрузки фото в VK: "{photo}": {str(e)}\n'
+                self._append_result(f'Проблема загрузки фото в VK: "{photo}": {str(e)}')
                 return {}
             except Exception as e:
                 last_error = e
                 if attempt < max_attempts:
                     await asyncio.sleep(1)
 
-        self.result += f'Проблема загрузки фото в VK: "{photo}": {str(last_error)}\n'
+        self._append_result(f'Проблема загрузки фото в VK: "{photo}": {str(last_error)}')
         return {}
 
     async def _upload_photo_to_server(self, photo: str, upload_url: str, session: aiohttp.ClientSession) -> dict:
@@ -469,7 +511,7 @@ class VkSender(Sender):
             photo_info = data['response'][0]
             return f"photo{photo_info['owner_id']}_{photo_info['id']}"
         except Exception as e:
-            self.result += f'Ошибка сохранения фото в VK: {str(e)}\n'
+            self._append_result(f'Ошибка сохранения фото в VK: {str(e)}')
             return None
 
     async def _upload_video(self, video: str, session: aiohttp.ClientSession, name: str | None = None,) -> list:
@@ -524,7 +566,7 @@ class VkSender(Sender):
             return attachments
 
         except Exception as e:
-            self.result += f'Проблема отправки видео в VK: {str(e)}\n'
+            self._append_result(f'Проблема отправки видео в VK: {str(e)}')
             return []
 
     def _build_story_clickable_stickers(self, width: int, height: int, link: str) -> str:
