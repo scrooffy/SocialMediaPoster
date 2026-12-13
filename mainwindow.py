@@ -24,13 +24,13 @@ from repost_window import RepostWindow
 class MainWindow(QMainWindow, Ui_MainWindow):
     def __init__(self):
         super(MainWindow, self).__init__()
-        self.poster = None                                          
+        self.poster = None
         self.files = None
         self.repost_dialog = None
 
         self.tg_check = True
         self.max_check = True
-        self.all_story_check = False
+        # Desired story state, kept while the matching network is unselected or a post is delayed.
         self.vk_story_check = False
         self.ok_story_check = False
 
@@ -115,7 +115,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
             self.ok_stories_checkbox.setEnabled(False)
             self.ok_stories_checkbox.setChecked(False)
-            
+
             ok_font = self.ok_checkbox.font()
             ok_font.setStrikeOut(True)
             self.ok_checkbox.setFont(ok_font)
@@ -131,12 +131,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if not self.create_vk and not self.create_ok:
             self.make_repost_button.setEnabled(False)
-            
+
             if not self.create_tg and not self.create_max:
                 self.send_button.setEnabled(False)
-
-        if not self.create_vk or not self.create_ok:
-            self.stories_all_checkbox.setEnabled(False)
 
         self.images_file_dialog.clicked.connect(self.open_file_dialog)
         self.send_button.clicked.connect(self.send_to_social_media)
@@ -165,8 +162,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.stories_all_checkbox.clicked.connect(self.stories_all_state_changed)
         self.vk_stories_checkbox.clicked.connect(self.stories_checkbox_state_changed)
         self.ok_stories_checkbox.clicked.connect(self.stories_checkbox_state_changed)
+        self.vk_checkbox.toggled.connect(self.stories_availability_changed)
+        self.ok_checkbox.toggled.connect(self.stories_availability_changed)
 
         self.files = list()
+
+        self.update_stories_availability()
 
     @asyncSlot()
     async def send_to_social_media(self) -> None:
@@ -197,7 +198,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         try:
             await self.poster.send_article(
                 telegram=to_telegram, vk=to_vk, ok=to_ok, max_msgr=to_max,
-                title=title, text=text, files=files, 
+                title=title, text=text, files=files,
                 date=delayed_post_date, send_story_vk=vk_stories, send_story_ok=ok_stories
             )
         except FileValidationError as e:
@@ -323,61 +324,88 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.files.insert(current_row + 1, self.files.pop(current_row))
 
     def delayed_date_state_changed(self) -> None:
-        if self.delayed_post_check.isChecked():
-            self.delayed_time.setEnabled(True)
-            
-            self.tg_check = self.telegram_checkbox.isChecked()
-            self.max_check = self.max_checkbox.isChecked()
-            self.all_story_check = self.stories_all_checkbox.isChecked()
-            self.vk_story_check = self.vk_stories_checkbox.isChecked()
-            self.ok_story_check = self.ok_stories_checkbox.isChecked()
+        delayed = self.delayed_post_check.isChecked()
+        self.delayed_time.setEnabled(delayed)
 
-            if self.create_tg:
-                self.telegram_checkbox.setEnabled(False)
-                self.telegram_checkbox.setChecked(False)
-            if self.create_max:
-                self.max_checkbox.setEnabled(False)
-                self.max_checkbox.setChecked(False)
+        tg_check = self.telegram_checkbox.isChecked()
+        max_check = self.max_checkbox.isChecked()
 
-            if self.create_vk and self.create_ok:
-                self.stories_all_checkbox.setEnabled(False)
-                self.stories_all_checkbox.setChecked(False)
-            if self.create_vk:
-                self.vk_stories_checkbox.setEnabled(False)
-                self.vk_stories_checkbox.setChecked(False)      
-            if self.create_ok:
-                self.ok_stories_checkbox.setEnabled(False)
-                self.ok_stories_checkbox.setChecked(False)
+        if delayed:
+            self.tg_check = tg_check
+            self.max_check = max_check
+            # Only enabled stories reflect a real choice; a disabled one already holds the wish.
+            if self.vk_stories_checkbox.isEnabled():
+                self.vk_story_check = self.vk_stories_checkbox.isChecked()
+            if self.ok_stories_checkbox.isEnabled():
+                self.ok_story_check = self.ok_stories_checkbox.isChecked()
+
+        if self.create_tg:
+            self.telegram_checkbox.setEnabled(not delayed)
+            self.telegram_checkbox.setChecked(False if delayed else self.tg_check)
+        if self.create_max:
+            self.max_checkbox.setEnabled(not delayed)
+            self.max_checkbox.setChecked(False if delayed else self.max_check)
+
+        self.update_stories_availability()
+
+    def update_stories_availability(self) -> None:
+        """Enable VK/OK stories by network selection; stories need the network's post."""
+        delayed = self.delayed_post_check.isChecked()
+
+        vk_enabled = self.create_vk and self.vk_checkbox.isChecked() and not delayed
+        ok_enabled = self.create_ok and self.ok_checkbox.isChecked() and not delayed
+
+        if vk_enabled:
+            self.vk_stories_checkbox.setEnabled(True)
+            self.vk_stories_checkbox.setChecked(self.vk_story_check)
+        elif self.vk_stories_checkbox.isEnabled() and self.vk_stories_checkbox.isChecked():
+            self.vk_story_check = True
+            self.vk_stories_checkbox.setEnabled(False)
+            self.vk_stories_checkbox.setChecked(False)
         else:
-            self.delayed_time.setEnabled(False)
+            self.vk_stories_checkbox.setEnabled(False)
+            self.vk_stories_checkbox.setChecked(False)
 
-            if self.create_tg:
-                self.telegram_checkbox.setEnabled(True)
-                self.telegram_checkbox.setChecked(self.tg_check)
-            if self.create_max:
-                self.max_checkbox.setEnabled(True)
-                self.max_checkbox.setChecked(self.max_check)
+        if ok_enabled:
+            self.ok_stories_checkbox.setEnabled(True)
+            self.ok_stories_checkbox.setChecked(self.ok_story_check)
+        elif self.ok_stories_checkbox.isEnabled() and self.ok_stories_checkbox.isChecked():
+            self.ok_story_check = True
+            self.ok_stories_checkbox.setEnabled(False)
+            self.ok_stories_checkbox.setChecked(False)
+        else:
+            self.ok_stories_checkbox.setEnabled(False)
+            self.ok_stories_checkbox.setChecked(False)
 
-            if self.create_vk and self.create_ok:
-                self.stories_all_checkbox.setEnabled(True)
-                self.stories_all_checkbox.setChecked(self.all_story_check)
-            if self.create_vk:
-                self.vk_stories_checkbox.setEnabled(True)
-                self.vk_stories_checkbox.setChecked(self.vk_story_check)
-            if self.create_ok:
-                self.ok_stories_checkbox.setEnabled(True)
-                self.ok_stories_checkbox.setChecked(self.ok_story_check)
-            
+        all_enabled = vk_enabled and ok_enabled
+        self.stories_all_checkbox.setEnabled(all_enabled)
+        self.stories_all_checkbox.setChecked(
+            all_enabled and self.vk_stories_checkbox.isChecked() and self.ok_stories_checkbox.isChecked()
+        )
+
+    def stories_availability_changed(self) -> None:
+        if self.vk_stories_checkbox.isEnabled():
+            self.vk_story_check = self.vk_stories_checkbox.isChecked()
+        if self.ok_stories_checkbox.isEnabled():
+            self.ok_story_check = self.ok_stories_checkbox.isChecked()
+        self.update_stories_availability()
+
     def stories_all_state_changed(self) -> None:
         send_stories = self.stories_all_checkbox.isChecked()
         if self.vk_stories_checkbox.isEnabled():
             self.vk_stories_checkbox.setChecked(send_stories)
+            self.vk_story_check = send_stories
         if self.ok_stories_checkbox.isEnabled():
             self.ok_stories_checkbox.setChecked(send_stories)
+            self.ok_story_check = send_stories
+        self.update_stories_availability()
 
     def stories_checkbox_state_changed(self) -> None:
-        vk_and_ok = self.vk_stories_checkbox.isChecked() and self.ok_stories_checkbox.isChecked()
-        self.stories_all_checkbox.setChecked(vk_and_ok)        
+        if self.vk_stories_checkbox.isEnabled():
+            self.vk_story_check = self.vk_stories_checkbox.isChecked()
+        if self.ok_stories_checkbox.isEnabled():
+            self.ok_story_check = self.ok_stories_checkbox.isChecked()
+        self.update_stories_availability()
 
     def get_timestamp(self) -> float:
         return self.delayed_time.dateTime().toPython().timestamp()
@@ -403,19 +431,32 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         about_dlg.exec()
 
     def format_text(self) -> None:
-        many_spaces_pattern = re.compile(r' {2,}|\t+')                  # 2 and more whitespaces or one and more tabs
+        many_spaces_pattern = re.compile(r' {2,}|\t+')  # 2 and more whitespaces or one and more tabs
+
+        def replace_hyphen(match: re.Match) -> str:
+            before, after = match.group(1), match.group(2)
+            if not before and not after:
+                return match.group(0)  # "кто-то", "10-20" keep the hyphen
+            text = match.string
+            at_line_start = match.start() == 0 or text[match.start() - 1] == '\n'
+            return '— ' if at_line_start else ' — '
+
+        hyphen_pattern = re.compile(r'([ \t]*)-([ \t]*)')
         formatted_text = re.sub(many_spaces_pattern, ' ', self.article_text.toPlainText().strip())
-        formatted_text = re.sub(r'^\s+', '', formatted_text, flags=re.MULTILINE)   # spaces after newline
-        formatted_text = re.sub(r'\s+\n', '\n', formatted_text)                   # spaces before newline
+        formatted_text = re.sub(hyphen_pattern, replace_hyphen, formatted_text)  # spaced hyphen to em dash
+        formatted_text = re.sub(r'^\s+', '', formatted_text, flags=re.MULTILINE)  # spaces after newline
+        formatted_text = re.sub(r'\s+\n', '\n', formatted_text)  # spaces before newline
         formatted_text = re.sub(r'\n+', '\n\n', formatted_text)  # newlines(1 or more) to double newlines
         self.article_text.setPlainText(formatted_text)
-        self.article_title.setText(re.sub(many_spaces_pattern, ' ', self.article_title.text().strip()))
+        title = re.sub(many_spaces_pattern, ' ', self.article_title.text().strip())
+        self.article_title.setText(re.sub(hyphen_pattern, replace_hyphen, title))
 
     def clear_all(self) -> None:
         self.article_text.setPlainText('')
         self.article_title.setText('')
         self.file_listWidget.clear()
         self.files.clear()
+
 
 def main():
     app = QApplication(sys.argv)
